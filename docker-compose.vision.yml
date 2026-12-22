@@ -1,0 +1,22 @@
+name: praxis-vision
+
+services:
+  vision:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda13
+    container_name: praxis-vision
+    restart: unless-stopped
+    gpus: all
+    command: >
+      -m /models/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+      --mmproj /models/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf
+      --alias praxis-vision
+      --host 0.0.0.0
+      --port 8080
+      --n-gpu-layers 99
+      --ctx-size 8192
+    environment:
+      LLAMA_API_KEY: ${VISION_API_KEY}
+    volumes:
+      - ${HOME}/models/qwen3vl:/models:ro
+    ports:
+      - "127.0.0.1:8091:8080"

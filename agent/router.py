@@ -8,6 +8,7 @@ from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 
 ROUTER_PROMPT = """You decide which toolkits a task needs.
 Reply with ONLY a JSON array of toolkit names, for example ["browser"].
+A task may need several toolkits; include every one it needs.
 Use [] if the task can be answered without any toolkit.
 
 Toolkits:

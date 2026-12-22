@@ -50,5 +50,21 @@
     "one_at_a_time": [
       "desktop_clipboard_read"
     ]
+  },
+  "desktop_ui": {
+    "enabled": true,
+    "description": "See and operate desktop applications: take a screenshot and answer questions about it, find buttons and other elements on screen, then click, type, press keys (for example alt+f4 to close a window) and scroll. Use it together with 'desktop' when an app must be opened first.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.screen"
+    },
+    "read_only": [],
+    "blocked": [],
+    "one_at_a_time": [
+      "input_click",
+      "input_type",
+      "input_key",
+      "input_scroll"
+    ]
   }
 }

@@ -1,10 +1,25 @@
 import asyncio
 import json
+import sys
+import termios
 
 from rich.console import Console
 from rich.prompt import Prompt
 
 console = Console()
+
+
+def _flush_stdin() -> None:
+    """Discard keystrokes typed ahead of the prompt, so nothing can answer it in advance."""
+    try:
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def _ask(*args, **kwargs):
+    _flush_stdin()
+    return Prompt.ask(*args, **kwargs)
 
 
 class ApprovalGate:
@@ -34,7 +49,7 @@ class ApprovalGate:
         console.print(f"[dim]{hint}[/dim]")
 
         answer = await asyncio.to_thread(
-            Prompt.ask, "Approve?", choices=choices, default="n"
+            _ask, "Approve?", choices=choices, default="n"
         )
         if answer == "a":
             self.always.add(name)
@@ -43,6 +58,6 @@ class ApprovalGate:
             return True, ""
 
         reason = await asyncio.to_thread(
-            Prompt.ask, "Reason for the agent (optional)", default=""
+            _ask, "Reason for the agent (optional)", default=""
         )
         return False, reason or "The user denied this action."
