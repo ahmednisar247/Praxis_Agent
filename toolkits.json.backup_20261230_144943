@@ -1,0 +1,84 @@
+{
+  "browser": {
+    "enabled": true,
+    "description": "Control a real web browser: open websites, search the web, click, type, fill forms, read page content, play videos on sites like YouTube.",
+    "source": {
+      "type": "mcp",
+      "server": "browser"
+    },
+    "read_only": [
+      "browser_snapshot",
+      "browser_find",
+      "browser_console_messages",
+      "browser_network_requests",
+      "browser_network_request",
+      "browser_wait_for",
+      "browser_take_screenshot"
+    ],
+    "blocked": [
+      "browser_run_code_unsafe"
+    ],
+    "one_at_a_time": [
+      "browser_evaluate",
+      "browser_file_upload"
+    ]
+  },
+  "gmail": {
+    "enabled": true,
+    "description": "Read the user's Gmail: list recent emails, search by sender, subject or date, and read email contents. Read-only, cannot send or delete.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.gmail"
+    },
+    "read_only": [],
+    "blocked": [],
+    "one_at_a_time": []
+  },
+  "desktop": {
+    "enabled": true,
+    "description": "Control this computer's desktop: launch apps, open files and folders, play/pause/skip media, get or set the volume, show notifications, read or write the clipboard, and check system status like CPU, memory, disk and battery.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.desktop"
+    },
+    "read_only": [
+      "desktop_media_status",
+      "desktop_get_volume",
+      "desktop_system_info"
+    ],
+    "blocked": [],
+    "one_at_a_time": [
+      "desktop_clipboard_read"
+    ]
+  },
+  "shell": {
+    "enabled": true,
+    "description": "Run shell commands and manage long-running jobs such as simulations, builds and scripts: start them in the background, wait for progress or completion, read and scan their logs for errors, and stop them.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.shell"
+    },
+    "read_only": [
+      "job_status",
+      "job_wait",
+      "job_output",
+      "log_scan"
+    ],
+    "blocked": [],
+    "one_at_a_time": [
+      "run_command",
+      "job_start"
+    ]
+  },
+  "files": {
+    "enabled": true,
+    "description": "Inspect files on this computer: read text files, list folders, search file contents, and scan log or result files for errors and warnings. Read-only; cannot modify files.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.files"
+    },
+    "read_only": [],
+    "blocked": [],
+    "one_at_a_time": []
+  }
+}

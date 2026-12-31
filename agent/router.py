@@ -6,12 +6,41 @@ from langchain_openai import ChatOpenAI
 from agent.approval import console
 from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 
-ROUTER_PROMPT = """You decide which toolkits a task needs.
-Reply with ONLY a JSON array of toolkit names, for example ["browser"].
-Use [] if the task can be answered without any toolkit.
+ROUTER_PROMPT = """You are a toolkit router for a computer-use agent.
 
-Toolkits:
-{catalog}"""
+Select ALL toolkits needed to complete the user's entire task, including
+file discovery, execution, displaying results and verification.
+
+Available toolkits and their capabilities:
+{catalog}
+
+Routing principles:
+- Select toolkits according to the operations required.
+- Consider the complete task, including locating existing resources.
+- ALWAYS use shell to launch applications and open files or folders.
+- NEVER select desktop for application launching or file/path opening.
+- Use application CLI commands and flags, such as `code <path>`,
+  `code --new-window <path>`, `xdg-open <path>` and `gtk-launch <app>`.
+- If no suitable CLI method exists, explain the limitation. Do not fall
+  back to desktop for application launching or file opening.
+- When the user supplies an exact path and wants it opened, select shell.
+- When locating a file and then opening it, select files and shell.
+- When locating an existing file and changing it, select files and shell.
+- When locating, changing and displaying a file, select files and shell.
+- Use files to find, locate, list and search files or folders.
+- Use files for read-only file inspection, reading contents and searching
+  file contents.
+- Keep files responsible for protected read-only file inspection.
+- Use shell for creating, editing, renaming, moving, copying and deleting
+  files, running commands and verifying command results.
+- Use desktop only for other desktop-specific operations that genuinely
+  require desktop integration.
+- Use browser for browser-based tasks and combine toolkits when necessary.
+- Select only the toolkits required.
+
+Return ONLY a valid JSON array containing toolkit names from the available list.
+Do not include explanations, markdown or additional text.
+Use [] only when no toolkit is required."""
 
 
 async def route_toolkits(task: str, registry) -> list[str]:

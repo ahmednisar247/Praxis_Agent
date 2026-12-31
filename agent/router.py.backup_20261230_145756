@@ -1,0 +1,67 @@
+import json
+import re
+
+from langchain_openai import ChatOpenAI
+
+from agent.approval import console
+from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
+
+ROUTER_PROMPT = """You are a toolkit router for a computer-use agent.
+
+Select ALL toolkits needed to complete the user's entire task, including
+file discovery, execution, displaying results and verification.
+
+Available toolkits and their capabilities:
+{catalog}
+
+Routing principles:
+- Select toolkits according to the operations required, not merely the
+  application or filename mentioned by the user.
+- Consider the complete task, including locating existing resources.
+- A filename without a directory path may require discovery before it can
+  be used. Select the files toolkit to locate or inspect existing files.
+- When locating an existing file and opening it in a desktop application,
+  select both files and desktop.
+- When locating an existing file and changing it, select both files and shell.
+- When locating, changing and displaying a file, select files, shell and desktop.
+- When the user supplies an exact path, discovery is unnecessary unless
+  another part of the task requires it.
+- Use files whenever the user asks to find, locate, list or search for
+  files or folders, including matching filenames, extensions or patterns.
+- Use files for read-only file inspection, reading contents and searching
+  file contents.
+- Use shell for creating, editing, renaming, moving and deleting files,
+  running commands and verifying command results.
+- Use desktop to launch applications and visibly open files or folders.
+- Opening an application alone requires desktop.
+- Creating or modifying a file does not require desktop unless the user
+  also wants it displayed in an application.
+- Use browser for browser-based tasks and combine toolkits when necessary.
+- Select only the toolkits required.
+
+Return ONLY a valid JSON array containing toolkit names from the available list.
+Do not include explanations, markdown or additional text.
+Use [] only when no toolkit is required."""
+
+
+async def route_toolkits(task: str, registry) -> list[str]:
+    valid = set(registry.enabled())
+    llm = ChatOpenAI(
+        base_url=LLM_BASE_URL, api_key=LLM_API_KEY, model=LLM_MODEL,
+        temperature=0,
+        max_tokens=1000,  # the model "thinks" first, and that counts toward the limit
+    )
+    reply = await llm.ainvoke([
+        ("system", ROUTER_PROMPT.format(catalog=registry.catalog())),
+        ("user", task),
+    ])
+    text = reply.content if isinstance(reply.content, str) else str(reply.content)
+    match = re.search(r"\[.*?\]", text, re.DOTALL)
+    try:
+        names = json.loads(match.group(0)) if match else None
+        if not isinstance(names, list):
+            raise ValueError("not a list")
+        return [n for n in names if n in valid]
+    except Exception:
+        console.print("[yellow]Router gave an unreadable answer; enabling all toolkits.[/yellow]")
+        return sorted(valid)

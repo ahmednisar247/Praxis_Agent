@@ -36,7 +36,7 @@
   },
   "desktop": {
     "enabled": true,
-    "description": "Control this computer's desktop: launch apps, open files and folders, play/pause/skip media, get or set the volume, show notifications, read or write the clipboard, and check system status like CPU, memory, disk and battery.",
+    "description": "Control the computer's desktop: launch applications, open files and folders in their default application, play/pause/skip media, get or set volume, show notifications, manage clipboard text, and check system status.",
     "source": {
       "type": "python",
       "module": "agent.toolkits.desktop"
@@ -50,5 +50,35 @@
     "one_at_a_time": [
       "desktop_clipboard_read"
     ]
+  },
+  "shell": {
+    "enabled": true,
+    "description": "Execute approved shell commands, create and modify files, run scripts and builds, and use application command-line interfaces to launch applications and open files or folders. Use application-specific options such as opening a new window. Manage long-running jobs such as simulations, builds and scripts. Do not use shell commands for file listing, filename discovery, file reading or file-content searching when the protected Files toolkit provides these operations.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.shell"
+    },
+    "read_only": [
+      "job_status",
+      "job_wait",
+      "job_output",
+      "log_scan"
+    ],
+    "blocked": [],
+    "one_at_a_time": [
+      "run_command",
+      "job_start"
+    ]
+  },
+  "files": {
+    "enabled": true,
+    "description": "Protected read-only file discovery and inspection. Use file_list to list directories and locate files by filename or pattern, including recursive searches. Use file_search to search file contents, file_read to read text files, and file_scan to inspect logs and result files for errors and warnings. This toolkit must be used instead of shell commands for these operations. Cannot create, edit, rename, move or delete files.",
+    "source": {
+      "type": "python",
+      "module": "agent.toolkits.files"
+    },
+    "read_only": [],
+    "blocked": [],
+    "one_at_a_time": []
   }
 }
