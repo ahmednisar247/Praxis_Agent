@@ -53,7 +53,7 @@
   },
   "shell": {
     "enabled": true,
-    "description": "Execute approved shell commands, create and modify files, run scripts and builds, and use application command-line interfaces to launch applications and open files or folders. Use application-specific options such as opening a new window. Manage long-running jobs such as simulations, builds and scripts. Do not use shell commands for file listing, filename discovery, file reading or file-content searching when the protected Files toolkit provides these operations.",
+    "description": "Execute approved shell commands, create and edit text files with exact content, run scripts and builds, and use application command-line interfaces to launch applications and open files or folders. Use application-specific options such as opening a new window. Manage long-running jobs such as simulations, builds and scripts. Do not use shell commands for file listing, filename discovery, file reading or file-content searching when the protected Files toolkit provides these operations.",
     "source": {
       "type": "python",
       "module": "agent.toolkits.shell"
@@ -67,7 +67,9 @@
     "blocked": [],
     "one_at_a_time": [
       "run_command",
-      "job_start"
+      "job_start",
+      "file_write",
+      "file_edit"
     ]
   },
   "files": {

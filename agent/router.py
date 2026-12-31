@@ -2,6 +2,7 @@ import json
 import re
 
 from langchain_openai import ChatOpenAI
+from rich.markup import escape
 
 from agent.approval import console
 from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
@@ -27,6 +28,7 @@ Routing principles:
 - When locating a file and then opening it, select files and shell.
 - When locating an existing file and changing it, select files and shell.
 - When locating, changing and displaying a file, select files and shell.
+- When writing code and testing or verifying it, select files and shell.
 - Use files to find, locate, list and search files or folders.
 - Use files for read-only file inspection, reading contents and searching
   file contents.
@@ -43,24 +45,59 @@ Do not include explanations, markdown or additional text.
 Use [] only when no toolkit is required."""
 
 
+def _arrays(text: str) -> list[list]:
+    """Every JSON array of strings in the text, in order."""
+    decoder, found, pos = json.JSONDecoder(), [], 0
+    while (start := text.find("[", pos)) != -1:
+        try:
+            value, pos = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            found.append(value)
+    return found
+
+
+def _parse(text: str, valid: set[str]) -> list[str] | None:
+    """The chosen toolkits, or None if the answer is unusable."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.I)
+    arrays = _arrays(text)
+    if not arrays:
+        return None
+    answer = arrays[-1]  # the final answer comes after any reasoning
+    lookup = {v.lower().rstrip("s"): v for v in valid}  # accepts "Files" or "file"
+    names = [lookup.get(n.strip().lower().rstrip("s")) for n in answer]
+    if None in names:
+        return None
+    return list(dict.fromkeys(names))
+
+
 async def route_toolkits(task: str, registry) -> list[str]:
     valid = set(registry.enabled())
-    llm = ChatOpenAI(
-        base_url=LLM_BASE_URL, api_key=LLM_API_KEY, model=LLM_MODEL,
-        temperature=0,
-        max_tokens=1000,  # the model "thinks" first, and that counts toward the limit
-    )
-    reply = await llm.ainvoke([
+    # If routing fails, leave desktop out: the agent can still request it.
+    fallback = sorted(valid - {"desktop"})
+    messages = [
         ("system", ROUTER_PROMPT.format(catalog=registry.catalog())),
         ("user", task),
-    ])
-    text = reply.content if isinstance(reply.content, str) else str(reply.content)
-    match = re.search(r"\[.*?\]", text, re.DOTALL)
+    ]
     try:
-        names = json.loads(match.group(0)) if match else None
-        if not isinstance(names, list):
-            raise ValueError("not a list")
-        return [n for n in names if n in valid]
-    except Exception:
-        console.print("[yellow]Router gave an unreadable answer; enabling all toolkits.[/yellow]")
-        return sorted(valid)
+        llm = ChatOpenAI(
+            base_url=LLM_BASE_URL, api_key=LLM_API_KEY, model=LLM_MODEL,
+            temperature=0,
+            max_tokens=2000,  # the model "thinks" first, and that counts toward the limit
+        )
+        for _ in range(2):
+            reply = await llm.ainvoke(messages)
+            text = reply.content if isinstance(reply.content, str) else "\n".join(
+                p.get("text", "") for p in reply.content if isinstance(p, dict))
+            names = _parse(text, valid)
+            if names is not None:
+                return names
+            messages += [("assistant", text or "(empty)"),
+                         ("user", "Reply with only a JSON array using these names: "
+                                  + json.dumps(sorted(valid)))]
+    except Exception as e:
+        console.print(f"[yellow]Router request failed: {escape(f'{type(e).__name__}: {e}')}[/yellow]")
+    console.print("[yellow]Router gave no usable answer; enabling the default toolkits.[/yellow]")
+    return fallback

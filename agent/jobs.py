@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -18,27 +19,31 @@ import psutil
 JOBS_DIR = Path(os.getenv("PRAXIS_JOBS_DIR", str(Path.home() / ".praxis" / "jobs")))
 MAX_OUTPUT_CHARS = 8000
 MAX_LINE_CHARS = 300
+MAX_READ_BYTES = 20_000_000
 _ID_RE = re.compile(r"^[\w-]{1,64}$")
 _SECRET_ENV = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
 
 # Best-effort safety net. The real control is that the user sees the exact command first.
 _BLOCKED = [
     (r"\bsudo\b|\bpkexec\b|\bdoas\b|(?:^|[;&|(]|\$\()\s*su(?:\s|$)", "privilege escalation is not allowed"),
-    (r"\brm\s+(?:-\S+\s+)*-\S*[rR]\S*\s+(?:-\S+\s+)*(?:/|~|\$HOME|/\*|\*)(?:\s|$)",
+    (r"\brm\s+(?:-\S+\s+)*-\S*[rR]\S*\s+(?:-\S+\s+)*[\"']?(?:(?:~|\$HOME|\$\{HOME\})(?:/\*?)?|/\*?|\*)[\"']?"
+     r"(?=\s|$|[;&|)])",
      "recursive delete of a root, home or wildcard path is not allowed"),
-    (r"\bmkfs(?:\.\w+)?\b|\bdd\b[^|;&]*\bof=/dev/", "writing to disks or filesystems is not allowed"),
-    (r"\b(?:shutdown|reboot|poweroff|halt)\b|\binit\s+[06]\b|\bsystemctl\s+(?:poweroff|reboot|halt)\b",
+    (r"\bmkfs(?:\.\w+)?\b|\bdd\b[^|;&]*\bof=/dev/(?!null\b)", "writing to disks or filesystems is not allowed"),
+    (r"(?:^|[;&|(]|\$\()\s*(?:shutdown|reboot|poweroff|halt)\b|\binit\s+[06]\b|\bsystemctl\s+(?:poweroff|reboot|halt)\b",
      "shutting down or rebooting is not allowed"),
     (r":\(\)\s*\{", "fork bombs are not allowed"),
     (r"\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", "piping downloads into a shell is not allowed"),
     (r"\bchmod\s+(?:-\S+\s+)*-\S*R\S*\s+\S+\s+/(?:\s|$)", "recursive permission change on / is not allowed"),
 ]
-_BLOCKED = [(re.compile(p), why) for p, why in _BLOCKED]
+_BLOCKED = [(re.compile(p, re.M), why) for p, why in _BLOCKED]
 
 ERROR_RE = re.compile(
     r"\b(?:error|errors|fatal|failed|failure|exception|traceback|segmentation fault|core dumped|"
-    r"panic|assertion|aborted|abort)\b", re.I)
-WARN_RE = re.compile(r"\bwarn(?:ing|ings)?\b", re.I)
+    r"panic|assertion|aborted|abort)\b|(?-i:\b\w+(?:Error|Exception)\b)", re.I)
+WARN_RE = re.compile(r"\bwarn(?:ing|ings)?\b|(?-i:\b\w+Warning\b)", re.I)
+# "0 errors" and "no failures" report success.
+_NEGATED_RE = re.compile(r"(?<![\w.])(?:0|no)\s+(?:errors?|failed|failures?|warnings?)\b", re.I)
 
 
 def check_command(command: str) -> str | None:
@@ -63,11 +68,26 @@ def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     return f"{text[:head]}\n...[{len(text) - head - tail} characters omitted]...\n{text[-tail:]}"
 
 
+def _regex(pattern: str) -> re.Pattern:
+    """Compile a pattern from the model; an invalid one is searched for as plain text."""
+    try:
+        return re.compile(pattern, re.I | re.M)
+    except re.error:
+        return re.compile(re.escape(pattern), re.I)
+
+
 def _cwd(cwd: str | None) -> str:
     p = Path(cwd).expanduser() if cwd else Path.home()
     if not p.is_dir():
         raise ValueError(f"working directory does not exist: {p}")
-    return str(p)
+    return str(p.resolve())
+
+
+def _kill_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def run_command(command: str, cwd: str | None = None, timeout: int = 60) -> dict:
@@ -76,23 +96,38 @@ def run_command(command: str, cwd: str | None = None, timeout: int = 60) -> dict
     if why:
         raise ValueError(f"Refused: {why}.")
     timeout = max(1, min(int(timeout), 300))
-    p = subprocess.Popen(["bash", "-c", command], cwd=_cwd(cwd), stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-                         errors="replace", env=clean_env(), start_new_session=True)
     timed_out = False
-    try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        os.killpg(p.pid, signal.SIGKILL)
-        out, _ = p.communicate()
+    # A file, not a pipe: a launched application that keeps the output open must not
+    # make us wait until the timeout and then kill it.
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen(["bash", "-c", command], cwd=_cwd(cwd), stdout=out,
+                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             env=clean_env(), start_new_session=True)
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            if p.poll() is None:  # timed out or interrupted
+                _kill_group(p.pid, signal.SIGKILL)
+                p.wait()
+        size = out.seek(0, os.SEEK_END)
+        if size > MAX_READ_BYTES:
+            out.seek(0)
+            head = out.read(MAX_OUTPUT_CHARS)
+            out.seek(size - MAX_OUTPUT_CHARS * 2)
+            data = head + b"\n...[output omitted]...\n" + out.read()
+        else:
+            out.seek(0)
+            data = out.read()
     return {"exit_code": None if timed_out else p.returncode, "timed_out": timed_out,
-            "timeout": timeout, "output": truncate(out or "")}
+            "timeout": timeout, "output": truncate(data.decode("utf-8", errors="replace"))}
 
 
 # ------------------------------------------------------------------ background jobs
 
 _procs: dict[str, subprocess.Popen] = {}
+_read_to: dict[str, int] = {}  # how far into each log wait() has reported
 
 
 def _dir(job_id: str) -> Path:
@@ -104,25 +139,65 @@ def _dir(job_id: str) -> Path:
     return d
 
 
+def _write_meta(d: Path, meta: dict) -> None:
+    tmp = d / "meta.json.tmp"
+    tmp.write_text(json.dumps(meta))
+    os.replace(tmp, d / "meta.json")  # never leaves a half-written file
+
+
+def _read_meta(d: Path) -> dict:
+    return json.loads((d / "meta.json").read_text())
+
+
+def _all_metas() -> list[dict]:
+    """Metadata of every readable job, newest first."""
+    if not JOBS_DIR.exists():
+        return []
+    metas = []
+    for p in JOBS_DIR.iterdir():
+        try:
+            meta = _read_meta(p)
+            meta["started"], meta["id"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        metas.append(meta)
+    # By start time: ids carry no year, so their order breaks at New Year.
+    return sorted(metas, key=lambda m: m["started"], reverse=True)
+
+
 def start(command: str, cwd: str | None = None, name: str = "") -> dict:
+    """Start a background job, or return the identical one that is already running."""
     why = check_command(command)
     if why:
         raise ValueError(f"Refused: {why}.")
     workdir = _cwd(cwd)
+    for meta in _all_metas():
+        if meta.get("command") == command and meta.get("cwd") == workdir and _alive(meta):
+            st = status(meta["id"])
+            if st["state"] == "running":
+                return {**st, "already_running": True}
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     job_id = time.strftime("%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     d = JOBS_DIR / job_id
     d.mkdir()
-    with open(d / "out.log", "wb") as out:
-        p = subprocess.Popen(
-            ["bash", "-c", 'bash -c "$1"; echo $? > "$2"', "praxis", command, str(d / "exit")],
-            cwd=workdir, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            env=clean_env(), start_new_session=True)
-    _procs[job_id] = p
-    meta = {"id": job_id, "name": name.strip() or command[:60], "command": command, "cwd": workdir,
-            "pid": p.pid, "started": time.time(), "stop_requested": False,
-            "create_time": psutil.Process(p.pid).create_time()}
-    (d / "meta.json").write_text(json.dumps(meta))
+    p = None
+    try:
+        with open(d / "out.log", "wb") as out:
+            p = subprocess.Popen(
+                ["bash", "-c", 'bash -c "$1"; echo $? > "$2"', "praxis", command, str(d / "exit")],
+                cwd=workdir, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                env=clean_env(), start_new_session=True)
+        _procs[job_id] = p
+        _write_meta(d, {"id": job_id, "name": name.strip() or command[:60], "command": command,
+                        "cwd": workdir, "pid": p.pid, "started": time.time(), "stop_requested": False,
+                        "create_time": psutil.Process(p.pid).create_time()})
+    except BaseException:
+        if p:
+            _kill_group(p.pid, signal.SIGKILL)
+        for f in d.iterdir():
+            f.unlink()
+        d.rmdir()
+        raise
     return status(job_id)
 
 
@@ -131,15 +206,28 @@ def _alive(meta: dict) -> bool:
         proc = psutil.Process(meta["pid"])
         return (proc.status() != psutil.STATUS_ZOMBIE
                 and abs(proc.create_time() - meta["create_time"]) < 1.5)  # guards against pid reuse
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
+    except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError):
         return False
+
+
+def _group_alive(pgid: int) -> bool:
+    for proc in psutil.process_iter():
+        try:
+            if os.getpgid(proc.pid) == pgid and proc.status() != psutil.STATUS_ZOMBIE:
+                return True
+        except (ProcessLookupError, PermissionError, psutil.Error):
+            continue
+    return False
 
 
 def status(job_id: str) -> dict:
     d = _dir(job_id)
-    meta = json.loads((d / "meta.json").read_text())
+    meta = _read_meta(d)
     if job_id in _procs:
         _procs[job_id].poll()  # reap, so a finished job is not left as a zombie
+    # Check the process first: reading the exit file first could report a job
+    # that finished in between as "lost".
+    alive = _alive(meta)
     exit_file = d / "exit"
     exit_code = None
     if exit_file.exists():
@@ -147,30 +235,41 @@ def status(job_id: str) -> dict:
             exit_code = int(exit_file.read_text().strip())
         except ValueError:
             exit_code = None
-    running = exit_code is None and _alive(meta)
+    running = exit_code is None and alive
     if running:
         state = "running"
+    elif meta.get("stop_requested") and exit_code != 0:
+        state = "stopped"
     elif exit_code == 0:
         state = "finished"
     elif exit_code is not None:
         state = "failed"
     else:
-        state = "stopped" if meta.get("stop_requested") else "lost"
+        state = "lost"
     log = d / "out.log"
-    end = time.time() if running else (exit_file.stat().st_mtime if exit_file.exists() else log.stat().st_mtime)
+    log_stat = log.stat() if log.exists() else None
+    if running:
+        end = time.time()
+    elif exit_file.exists():
+        end = exit_file.stat().st_mtime
+    else:
+        end = log_stat.st_mtime if log_stat else meta["started"]
     return {"id": job_id, "name": meta["name"], "command": meta["command"], "cwd": meta["cwd"],
             "state": state, "exit_code": exit_code, "runtime_s": round(end - meta["started"], 1),
-            "log_bytes": log.stat().st_size if log.exists() else 0, "log": str(log)}
+            "log_bytes": log_stat.st_size if log_stat else 0, "log": str(log)}
 
 
 def list_jobs(limit: int = 15) -> list[dict]:
-    if not JOBS_DIR.exists():
-        return []
-    ids = sorted((p.name for p in JOBS_DIR.iterdir() if (p / "meta.json").exists()), reverse=True)
-    return [status(i) for i in ids[:limit]]
+    jobs = []
+    for meta in _all_metas()[:limit]:
+        try:
+            jobs.append(status(meta["id"]))
+        except (OSError, ValueError, KeyError):
+            continue
+    return jobs
 
 
-def _read_lines(path: Path, max_bytes: int = 20_000_000) -> list[str]:
+def _read_lines(path: Path, max_bytes: int = MAX_READ_BYTES) -> list[str]:
     size = path.stat().st_size
     with open(path, "rb") as f:
         if size > max_bytes:
@@ -181,59 +280,78 @@ def _read_lines(path: Path, max_bytes: int = 20_000_000) -> list[str]:
 
 def output(job_id: str, tail: int = 50, grep: str = "") -> dict:
     d = _dir(job_id)
-    lines = _read_lines(d / "out.log") if (d / "out.log").exists() else []
+    log = d / "out.log"
+    lines = _read_lines(log) if log.exists() else []
     total = len(lines)
     if grep:
-        rx = re.compile(grep, re.I)
+        rx = _regex(grep)
         lines = [f"{i}: {ln}" for i, ln in enumerate(lines, 1) if rx.search(ln)]
     lines = lines[-max(1, min(int(tail), 400)):]
     text = "\n".join(ln[:MAX_LINE_CHARS] for ln in lines)
-    return {"total_lines": total, "shown": len(lines), "text": truncate(text)}
+    result = {"total_lines": total, "shown": len(lines), "text": truncate(text)}
+    if log.exists() and log.stat().st_size > MAX_READ_BYTES:
+        result["note"] = "large log: only its end was read, so line numbers are relative to that part"
+    return result
 
 
 def wait(job_id: str, timeout: int = 60, until: str = "") -> dict:
-    """Block until the job ends, new output matches `until`, or `timeout` seconds pass."""
+    """Block until the job ends, unreported output matches `until`, or `timeout` seconds pass."""
     d = _dir(job_id)
-    rx = re.compile(until, re.I | re.M) if until else None
+    rx = _regex(until) if until else None
     timeout = max(1, min(int(timeout), 120))
     log = d / "out.log"
-    offset = log.stat().st_size if log.exists() else 0
-    t0, matched, new = time.time(), False, ""
+    # Start where the last wait stopped, so output printed between calls is not missed.
+    offset = _read_to.get(job_id, 0)
+    t0, matched_line, new, partial = time.time(), "", b"", b""
     while True:
-        st = status(job_id)
-        if log.exists() and log.stat().st_size > offset:
+        st = status(job_id)  # before reading, so a finished job's last output is included
+        size = log.stat().st_size if log.exists() else 0
+        if size > offset:
             with open(log, "rb") as f:
+                offset = max(offset, size - MAX_READ_BYTES)
                 f.seek(offset)
-                new = f.read().decode("utf-8", errors="replace")
-        if rx and rx.search(new):
-            matched = True
-            break
+                chunk = f.read(size - offset)
+            offset += len(chunk)
+            new = (new + chunk)[-100_000:]
+            if rx:
+                text = partial + chunk
+                partial = text[text.rfind(b"\n") + 1:][-10_000:]
+                m = rx.search(text.decode("utf-8", errors="replace"))
+                if m:
+                    s = m.string
+                    end = s.find("\n", m.end())
+                    matched_line = s[s.rfind("\n", 0, m.start()) + 1:end if end >= 0 else None]
+                    break
         if st["state"] != "running" or time.time() - t0 >= timeout:
             break
         time.sleep(0.5)
+    _read_to[job_id] = offset
     st = status(job_id)
-    tail = "\n".join(ln[:MAX_LINE_CHARS] for ln in new.splitlines()[-40:])
-    return {"status": st, "matched": matched, "waited_s": round(time.time() - t0, 1),
-            "new_output": truncate(tail, 4000)}
+    lines = new.decode("utf-8", errors="replace").splitlines()[-40:]
+    result = {"status": st, "matched": bool(matched_line), "waited_s": round(time.time() - t0, 1),
+              "new_output": truncate("\n".join(ln[:MAX_LINE_CHARS] for ln in lines), 4000)}
+    if matched_line:
+        result["matched_line"] = matched_line[:MAX_LINE_CHARS]
+    elif st["state"] != "running":
+        result["note"] = "the job has ended; do not wait for it again"
+    return result
 
 
 def stop(job_id: str) -> dict:
     d = _dir(job_id)
-    meta = json.loads((d / "meta.json").read_text())
+    meta = _read_meta(d)
     if status(job_id)["state"] != "running":
         return status(job_id)
     meta["stop_requested"] = True
-    (d / "meta.json").write_text(json.dumps(meta))
+    _write_meta(d, meta)
     for sig, grace in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
-        try:
-            os.killpg(meta["pid"], sig)
-        except ProcessLookupError:
-            break
+        _kill_group(meta["pid"], sig)
         end = time.time() + grace
         while time.time() < end:
             if job_id in _procs:
                 _procs[job_id].poll()
-            if not _alive(meta):
+            # Wait for the whole group: children can outlive the leading shell.
+            if not _group_alive(meta["pid"]):
                 return status(job_id)
             time.sleep(0.2)
     return status(job_id)
@@ -242,19 +360,22 @@ def stop(job_id: str) -> dict:
 # ------------------------------------------------------------------ log scanning
 
 def scan_lines(lines: list[str], pattern: str = "", max_matches: int = 20) -> dict:
-    custom = re.compile(pattern, re.I) if pattern else None
-    errors = warnings = 0
+    custom = _regex(pattern) if pattern else None
+    max_matches = max(1, min(int(max_matches), 60))
+    errors = warnings = custom_count = 0
     matches = []
     for i, ln in enumerate(lines, 1):
-        is_err, is_warn = bool(ERROR_RE.search(ln)), bool(WARN_RE.search(ln))
+        cleaned = _NEGATED_RE.sub("", ln)
+        is_err, is_warn = bool(ERROR_RE.search(cleaned)), bool(WARN_RE.search(cleaned))
         is_custom = bool(custom and custom.search(ln))
-        errors += is_err and not is_custom
+        errors += is_err
         warnings += is_warn and not is_err
-        if (is_custom or is_err or is_warn) and len(matches) < max(1, min(int(max_matches), 60)):
+        custom_count += is_custom
+        if (is_custom or is_err or is_warn) and len(matches) < max_matches:
             kind = "match" if is_custom else "error" if is_err else "warning"
             matches.append(f"{i} [{kind}]: {ln[:MAX_LINE_CHARS]}")
-    custom_count = sum(1 for ln in lines if custom.search(ln)) if custom else None
-    return {"lines": len(lines), "errors": errors, "warnings": warnings, "custom_matches": custom_count,
+    return {"lines": len(lines), "errors": errors, "warnings": warnings,
+            "custom_matches": custom_count if custom else None,
             "matches": matches, "last_lines": [ln[:MAX_LINE_CHARS] for ln in lines[-8:]]}
 
 
