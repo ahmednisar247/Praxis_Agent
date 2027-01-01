@@ -7,6 +7,8 @@ the agent's approval gate before these functions are called.
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -90,6 +92,59 @@ def _kill_group(pgid: int, sig: int) -> None:
         pass
 
 
+def check_outputs(paths: list[str], since: float) -> list[str]:
+    """Problems with the files a command was expected to create or update."""
+    problems = []
+    for raw in paths or []:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            problems.append(f"{raw}: expected output must be an absolute path")
+        elif not p.exists():
+            problems.append(f"{p}: was not created")
+        elif p.stat().st_mtime < since - 1:
+            problems.append(f"{p}: exists but was not updated by this run")
+        elif p.is_file() and p.stat().st_size == 0:
+            problems.append(f"{p}: is empty")
+    return problems
+
+
+def _processes_named(name: str) -> int:
+    count = 0
+    for proc in psutil.process_iter(["name", "cmdline", "status"]):
+        info = proc.info
+        if info["status"] == psutil.STATUS_ZOMBIE or proc.pid == os.getpid():
+            continue
+        first = (info["cmdline"] or [""])[0]
+        count += name in (info["name"], os.path.basename(first))
+    return count
+
+
+def launch(program: str, args: list[str], new_window: bool = False, settle: float = 2.0) -> dict:
+    """Start a desktop application without waiting for it, and report what can be observed."""
+    why = check_command(shlex.join([program, *args]))
+    if why:
+        raise ValueError(f"Refused: {why}.")
+    path = shutil.which(program)
+    if not path:
+        raise ValueError(f"program not found: {program}")
+    name = os.path.basename(program)
+    before = _processes_named(name)
+    if before and not args and not new_window:
+        return {"launched": False, "already_running": before}
+    argv = [path, *(["--new-window"] if new_window and "--new-window" not in args else []), *args]
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen(argv, cwd=str(Path.home()), stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, env=clean_env(), start_new_session=True)
+        try:
+            p.wait(timeout=settle)
+        except subprocess.TimeoutExpired:
+            pass
+        out.seek(0)
+        text = out.read(4000).decode("utf-8", errors="replace")
+    return {"launched": True, "already_running": before, "exit_code": p.poll(),
+            "processes_now": _processes_named(name), "output": text}
+
+
 def run_command(command: str, cwd: str | None = None, timeout: int = 60) -> dict:
     """Run a command to completion (or timeout) and return its exit code and output."""
     why = check_command(command)
@@ -109,7 +164,17 @@ def run_command(command: str, cwd: str | None = None, timeout: int = 60) -> dict
             timed_out = True
         finally:
             if p.poll() is None:  # timed out or interrupted
+                # Also kill descendants that moved to a process group of their own.
+                try:
+                    children = psutil.Process(p.pid).children(recursive=True)
+                except psutil.Error:
+                    children = []
                 _kill_group(p.pid, signal.SIGKILL)
+                for child in children:
+                    try:
+                        child.kill()
+                    except psutil.Error:
+                        pass
                 p.wait()
         size = out.seek(0, os.SEEK_END)
         if size > MAX_READ_BYTES:
@@ -165,7 +230,7 @@ def _all_metas() -> list[dict]:
     return sorted(metas, key=lambda m: m["started"], reverse=True)
 
 
-def start(command: str, cwd: str | None = None, name: str = "") -> dict:
+def start(command: str, cwd: str | None = None, name: str = "", expect_files: list[str] | None = None) -> dict:
     """Start a background job, or return the identical one that is already running."""
     why = check_command(command)
     if why:
@@ -190,7 +255,8 @@ def start(command: str, cwd: str | None = None, name: str = "") -> dict:
         _procs[job_id] = p
         _write_meta(d, {"id": job_id, "name": name.strip() or command[:60], "command": command,
                         "cwd": workdir, "pid": p.pid, "started": time.time(), "stop_requested": False,
-                        "create_time": psutil.Process(p.pid).create_time()})
+                        "create_time": psutil.Process(p.pid).create_time(),
+                        "expect_files": expect_files or []})
     except BaseException:
         if p:
             _kill_group(p.pid, signal.SIGKILL)
@@ -254,7 +320,9 @@ def status(job_id: str) -> dict:
         end = exit_file.stat().st_mtime
     else:
         end = log_stat.st_mtime if log_stat else meta["started"]
-    return {"id": job_id, "name": meta["name"], "command": meta["command"], "cwd": meta["cwd"],
+    missing = check_outputs(meta.get("expect_files"), meta["started"]) if state == "finished" else []
+    return {"output_problems": missing, "expected": len(meta.get("expect_files") or []),
+            "id": job_id, "name": meta["name"], "command": meta["command"], "cwd": meta["cwd"],
             "state": state, "exit_code": exit_code, "runtime_s": round(end - meta["started"], 1),
             "log_bytes": log_stat.st_size if log_stat else 0, "log": str(log)}
 
@@ -278,7 +346,7 @@ def _read_lines(path: Path, max_bytes: int = MAX_READ_BYTES) -> list[str]:
     return data.decode("utf-8", errors="replace").splitlines()
 
 
-def output(job_id: str, tail: int = 50, grep: str = "") -> dict:
+def output(job_id: str, tail: int = 50, grep: str = "", start_line: int = 0) -> dict:
     d = _dir(job_id)
     log = d / "out.log"
     lines = _read_lines(log) if log.exists() else []
@@ -286,9 +354,22 @@ def output(job_id: str, tail: int = 50, grep: str = "") -> dict:
     if grep:
         rx = _regex(grep)
         lines = [f"{i}: {ln}" for i, ln in enumerate(lines, 1) if rx.search(ln)]
-    lines = lines[-max(1, min(int(tail), 400)):]
-    text = "\n".join(ln[:MAX_LINE_CHARS] for ln in lines)
-    result = {"total_lines": total, "shown": len(lines), "text": truncate(text)}
+    count = max(1, min(int(tail), 400))
+    first = max(0, int(start_line) - 1)
+    chosen = lines[first:first + count] if start_line else lines[-count:]
+    # Return whole lines only, so nothing disappears from the middle.
+    kept, size = [], 0
+    for ln in (chosen if start_line else reversed(chosen)):
+        ln = ln[:MAX_LINE_CHARS]
+        if size + len(ln) > 6500:
+            break
+        kept.append(ln)
+        size += len(ln) + 1
+    if not start_line:
+        kept.reverse()
+    result = {"total_lines": total, "shown": len(kept), "text": "\n".join(kept)}
+    if start_line and not grep and first + len(kept) < total:
+        result["next_line"] = first + len(kept) + 1
     if log.exists() and log.stat().st_size > MAX_READ_BYTES:
         result["note"] = "large log: only its end was read, so line numbers are relative to that part"
     return result

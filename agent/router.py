@@ -68,24 +68,45 @@ def _parse(text: str, valid: set[str]) -> list[str] | None:
     answer = arrays[-1]  # the final answer comes after any reasoning
     lookup = {v.lower().rstrip("s"): v for v in valid}  # accepts "Files" or "file"
     names = [lookup.get(n.strip().lower().rstrip("s")) for n in answer]
-    if None in names:
-        return None
-    return list(dict.fromkeys(names))
+    known = [n for n in names if n]
+    if answer and not known:
+        return None  # only unknown names: ask again
+    return list(dict.fromkeys(known))
 
 
-async def route_toolkits(task: str, registry) -> list[str]:
+_HINTS = {
+    "browser": r"\b(website|web page|browser|browse|youtube|google|url|https?://|online)\b",
+    "gmail": r"\b(e-?mails?|gmail|inbox)\b",
+    "desktop": r"\b(volume|clipboard|notification|pause|music|media|battery|cpu|memory usage)\b",
+    "files": r"\b(files?|folders?|director(?:y|ies)|read|find|search|logs?)\b",
+    "shell": r"\b(run|execute|create|write|edit|test|build|install|open|launch|script|delete|move|copy)\b",
+}
+
+
+def _guess(task: str, valid: set[str]) -> list[str]:
+    """Used only when the model's answer is unusable. Anything missed can be requested later."""
+    return sorted(n for n, rx in _HINTS.items() if n in valid and re.search(rx, task, re.I))
+
+
+def _shorten(task: str) -> str:
+    """The router needs the intent, not pasted code. A shorter prompt is answered sooner."""
+    task = re.sub(r"^(`{3,}|~{3,}).*?^\1[ \t]*$", "[code block]", task, flags=re.M | re.S)
+    return task if len(task) <= 3000 else f"{task[:2000]}\n[...]\n{task[-800:]}"
+
+
+async def route_toolkits(task: str, registry, previous: list[str] | None = None) -> list[str]:
     valid = set(registry.enabled())
-    # If routing fails, leave desktop out: the agent can still request it.
-    fallback = sorted(valid - {"desktop"})
     messages = [
         ("system", ROUTER_PROMPT.format(catalog=registry.catalog())),
-        ("user", task),
+        ("user", _shorten(task) + (f"\n\n(Toolkits used for the previous request, relevant only "
+                                   f"if this one continues it: {', '.join(previous)})" if previous else "")),
     ]
     try:
         llm = ChatOpenAI(
             base_url=LLM_BASE_URL, api_key=LLM_API_KEY, model=LLM_MODEL,
             temperature=0,
             max_tokens=2000,  # the model "thinks" first, and that counts toward the limit
+            timeout=90, max_retries=1,
         )
         for _ in range(2):
             reply = await llm.ainvoke(messages)
@@ -99,5 +120,7 @@ async def route_toolkits(task: str, registry) -> list[str]:
                                   + json.dumps(sorted(valid)))]
     except Exception as e:
         console.print(f"[yellow]Router request failed: {escape(f'{type(e).__name__}: {e}')}[/yellow]")
-    console.print("[yellow]Router gave no usable answer; enabling the default toolkits.[/yellow]")
-    return fallback
+    guess = _guess(task, valid)
+    console.print(f"Router gave no usable answer; guessed from the wording: {guess or 'none'}",
+                  style="yellow", markup=False)
+    return guess

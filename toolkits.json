@@ -36,7 +36,7 @@
   },
   "desktop": {
     "enabled": true,
-    "description": "Control the computer's desktop: launch applications, open files and folders in their default application, play/pause/skip media, get or set volume, show notifications, manage clipboard text, and check system status.",
+    "description": "Desktop controls: play/pause/skip media, get or set volume, show notifications, manage clipboard text, and check system status. Does not launch applications or open files; shell does that.",
     "source": {
       "type": "python",
       "module": "agent.toolkits.desktop"
@@ -46,7 +46,10 @@
       "desktop_get_volume",
       "desktop_system_info"
     ],
-    "blocked": [],
+    "blocked": [
+      "desktop_open_app",
+      "desktop_open_path"
+    ],
     "one_at_a_time": [
       "desktop_clipboard_read"
     ]
@@ -69,7 +72,9 @@
       "run_command",
       "job_start",
       "file_write",
-      "file_edit"
+      "file_edit",
+      "app_launch",
+      "file_append"
     ]
   },
   "files": {

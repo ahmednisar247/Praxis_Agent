@@ -28,7 +28,7 @@ async def ask(prompt: str) -> str:
         raise asyncio.CancelledError from None
 
 
-async def read_input(prompt: str) -> str:
+async def read_input(prompt: str, flush: bool = True) -> str:
     """Read one answer. A pasted multiline block arrives as a single string.
 
     Anything typed or pasted before the prompt appeared is thrown away, so that
@@ -36,10 +36,11 @@ async def read_input(prompt: str) -> str:
     global _session
     if _session is None:
         _session = PromptSession(key_bindings=_keys)
-    clear_typeahead(_session.app.input)
     try:
         import termios
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        if flush:
+            clear_typeahead(_session.app.input)
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
     except (ImportError, OSError, ValueError):
         pass  # not a terminal
     except Exception as exc:  # termios.error
